@@ -164,6 +164,24 @@
  * at the time this was written — confirm against a live response and
  * adjust the field name in sendToVMG() below if it's null in practice.
  *
+ * ─────────────────────────────────────────────────────────────────────────
+ * SKIPPED INTENTS PER DESTINATION (added 2026-11-08)
+ * ─────────────────────────────────────────────────────────────────────────
+ * DealerOS no longer receives "policySubmitted" records — a completed
+ * application no longer creates a DealerOS lead (progress is tracked in D1
+ * `application_progress` instead). Everything else still goes to DealerOS:
+ * highIntent / lowIntent / "incomplete application". Other destinations
+ * (HubSpot, CMS, VMG) still receive policySubmitted as before.
+ *
+ * A skipped delivery is treated as a SUCCESS for dedup purposes: the cacheKey
+ * done marker is still written (so queue-worker reports "skipped-done" and
+ * cron-worker never retries it), no external id is stored, and the response
+ * is { ok: true, externalLeadId: null, rejected: false, skipped: true }.
+ *
+ * To change this per destination, set `skipIntents` on the dest object
+ * (e.g. skipIntents: [] re-enables DealerOS for policySubmitted). With no
+ * skipIntents on dest, DEFAULT_SKIPPED_INTENTS below applies.
+ *
  * REQUIRED wrangler.toml:
  *   [[kv_namespaces]] binding = "LEADS_SYNC_CACHE"  (mark done on success)
  *   [[kv_namespaces]] binding = "VMG_AUTH_CACHE"    (VMG token cache)
@@ -177,6 +195,17 @@ const DONE_MARKER_TTL = 604800; // 7 days — matches the dedup cache's existing
 // so processIntegrationMessage() marks the lead-destination pair done and
 // returns { rejected: true } instead of failing — see "TERMINAL REJECTIONS"
 // in the file header.
+// Intents a destination type does NOT receive unless dest.skipIntents says
+// otherwise. See file header "SKIPPED INTENTS PER DESTINATION".
+const DEFAULT_SKIPPED_INTENTS = {
+  dealeros: ["policySubmitted"],
+};
+
+function shouldSkipDelivery(dest, intent) {
+  const skipped = Array.isArray(dest?.skipIntents) ? dest.skipIntents : (DEFAULT_SKIPPED_INTENTS[dest?.type] || []);
+  return skipped.includes(intent);
+}
+
 class TerminalRejectionError extends Error {
   constructor(message) {
     super(message);
@@ -259,8 +288,8 @@ export default {
       let body;
       try {
         body = await request.json();
-        const { externalLeadId, rejected, reason } = await processIntegrationMessage(body, env);
-        return new Response(JSON.stringify({ ok: true, externalLeadId, rejected, reason }), {
+        const { externalLeadId, rejected, reason, skipped } = await processIntegrationMessage(body, env);
+        return new Response(JSON.stringify({ ok: true, externalLeadId, rejected, reason, ...(skipped ? { skipped: true } : {}) }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -305,6 +334,16 @@ export default {
 async function processIntegrationMessage(msg, env) {
   const { dest, lead, intent, approvalChance, cacheKey } = msg;
   let result;
+
+  // Destination does not receive this intent (e.g. DealerOS + policySubmitted).
+  // Mark done so it is never re-sent or retried; nothing is sent to the CRM.
+  // Logged with console.log (not error) so alert-worker stays quiet, and the
+  // wording avoids the word "lead" for the same keyword-rule reason as above.
+  if (shouldSkipDelivery(dest, intent)) {
+    console.log(`⏭️ [integration] ${dest.type} delivery skipped for intent "${intent}" — disabled for this destination. Contact: ${lead?.firstName} ${lead?.lastName}. Marked done. Key: ${cacheKey}.`);
+    await env.LEADS_SYNC_CACHE.put(cacheKey, "1", { expirationTtl: DONE_MARKER_TTL });
+    return { externalLeadId: null, rejected: false, reason: null, skipped: true };
+  }
 
   try {
     switch (dest.type) {
