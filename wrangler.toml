@@ -12,6 +12,13 @@ id = "5bdb23b812e54e0fbd9b70dfa25cd5db"
 binding = "VMG_AUTH_CACHE"
 id = "16c54f9e62cd4127a58c47ff09e775a6"
 
+# Read-only stock lookup for DealerOS lead prices (same database as the
+# efficient-finance-widget backend)
+[[d1_databases]]
+binding = "STOCK_DB"
+database_name = "postal-codes-db"
+database_id = "a518623c-f74b-4889-98da-d9ddda0ff632"
+
 [observability.logs]
 enabled = true
 invocation_logs = true
