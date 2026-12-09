@@ -121,11 +121,12 @@
  * DEALEROS NOTES
  * ─────────────────────────────────────────────────────────────────────────
  * /api/lead/create requires vehicle_specifications.{year,make,model,new_used}
- * ALL FOUR together, OR lead.stock_number — we never have stock_number, so
- * vehicle_specifications is only sent when we have make+model. year is
+ * ALL FOUR together, OR lead.stock_number. vehicle_specifications is sent
+ * when we have make+model. year is
  * resolved via resolveVehicleYear(): uses lead.vehicleYear if Seriti ever
- * supplies it, otherwise defaults to the current year for NEW and
- * (current year - 2) for USED, since Seriti/CMS leads carry condition but
+ * supplies it, otherwise (added 2026-12-10) the year of the matching D1 stock
+ * unit when every match shares one year, otherwise the hardcoded fallback
+ * below, since Seriti/CMS leads carry condition but
  * not model year. dest.leadSource/dest.enquiryMethod must be valid DealerOS
  * enum values (see their docs) — invalid values 422 rather than failing
  * silently, and that will surface as a normal thrown error/log line below.
@@ -182,9 +183,36 @@
  * (e.g. skipIntents: [] re-enables DealerOS for policySubmitted). With no
  * skipIntents on dest, DEFAULT_SKIPPED_INTENTS below applies.
  *
+ * ─────────────────────────────────────────────────────────────────────────
+ * DEALEROS SELLING PRICE / STOCK NUMBER (added 2026-12-10)
+ * ─────────────────────────────────────────────────────────────────────────
+ * Prices come from D1 `vehicle_stock` (kept in step with DealerOS by the
+ * backend's daily stock sync; vehicle_no = DealerOS stock_number,
+ * selling_price = rand, VAT incl.). Needs the optional STOCK_DB binding
+ * below — without it nothing here changes and leads go out exactly as before.
+ *
+ * DealerOS accepts a vehicle in ONE of two forms, never both:
+ *   1. lead.stock_number — DealerOS resolves the unit and its own price.
+ *      selling_price/colour are NOT allowed with it. Used only when the lead
+ *      carries an explicit lead.vehicleStockNumber that exists in D1 (an
+ *      exact match). Set dest.preferStockNumber = false to disable.
+ *      If DealerOS answers 422 mentioning the stock number (unit sold or
+ *      unknown there), the send is retried ONCE with form 2.
+ *   2. vehicle_specifications {year, make, model, new_used[, selling_price]}.
+ *      selling_price is added when D1 has a price for the lead's vehicle:
+ *      matched on make+model (case-insensitive), plus year and New/Used when
+ *      the lead has them. If several units match with DIFFERENT prices the
+ *      price is left out — a wrong price on a lead is worse than none.
+ * The price must be > 0 and <= 99999999.99 (DealerOS limit) or it is omitted.
+ * A D1 failure never blocks a lead: the lookup logs a warning and the lead
+ * is sent without a price.
+ *
  * REQUIRED wrangler.toml:
  *   [[kv_namespaces]] binding = "LEADS_SYNC_CACHE"  (mark done on success)
  *   [[kv_namespaces]] binding = "VMG_AUTH_CACHE"    (VMG token cache)
+ * OPTIONAL wrangler.toml (adds selling price / stock number to DealerOS leads):
+ *   [[d1_databases]] binding = "STOCK_DB"  (the backend's DB — database_name
+ *   "postal-codes-db", same database_id as efficient-finance-widget's DB)
  */
 
 const DONE_MARKER_TTL = 604800; // 7 days — matches the dedup cache's existing TTL scheme.
@@ -357,7 +385,7 @@ async function processIntegrationMessage(msg, env) {
         result = await sendToVMG(lead, intent, approvalChance, dest, env);
         break;
       case "dealeros":
-        result = await sendToDealerOS(lead, intent, approvalChance, dest);
+        result = await sendToDealerOS(lead, intent, approvalChance, dest, env);
         break;
       default:
         throw new Error(`Unknown destination type: ${dest.type} — this Worker only handles hubspot/cms/vmg/dealeros. Email digest lives in digest-worker.`);
@@ -741,8 +769,9 @@ async function sendToVMG(lead, intent, approvalChance, dest, env) {
 // value, same reasoning as before: a skipped condition is NOT the same
 // signal as a confirmed used vehicle, so it shouldn't silently inherit the
 // used-vehicle default.
-function resolveVehicleYear(lead) {
+function resolveVehicleYear(lead, stockYear) {
   if (lead.vehicleYear) return String(lead.vehicleYear);
+  if (stockYear) return String(stockYear); // D1 unit year, only passed when every matching unit shares it
   const isUsed = String(lead.vehicleCondition || "").trim().toUpperCase() === "USED";
   return isUsed ? "2024" : "2026";
 }
@@ -883,13 +912,73 @@ async function testDealerOSAuth(dealerosToken) {
   return { profile, listings };
 }
 
-async function sendToDealerOS(lead, intent, approvalChance, dest) {
+// ─── DealerOS: price / stock number lookup from D1 (see file header) ──────────
+// DealerOS rejects selling_price above this (and anything <= 0).
+const DEALEROS_MAX_PRICE = 99999999.99;
+
+function validDealerOSPrice(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n > DEALEROS_MAX_PRICE) return null;
+  return Math.round(n * 100) / 100;
+}
+
+// Never throws. Returns null (no STOCK_DB, no match, or D1 error) or
+// { exact, stockNumber, price, year } where:
+//   exact       true only for an explicit lead.vehicleStockNumber found in D1
+//   stockNumber the D1 vehicle_no (= DealerOS stock_number) for an exact match
+//   price       rand, or null when matches disagree on price / price invalid
+//   year        set only when every matching unit shares one year
+async function lookupDealerOSStock(env, lead) {
+  const db = env && env.STOCK_DB;
+  if (!db) return null;
+  try {
+    const stockNo = String(lead.vehicleStockNumber || "").trim();
+    if (stockNo) {
+      const row = await db
+        .prepare("SELECT vehicle_no, year, selling_price FROM vehicle_stock WHERE vehicle_no = ?")
+        .bind(stockNo)
+        .first();
+      if (row) {
+        return { exact: true, stockNumber: row.vehicle_no, price: validDealerOSPrice(row.selling_price), year: row.year || null };
+      }
+      console.warn(`  ⚠️  [dealeros] vehicleStockNumber ${stockNo} not found in D1 — falling back to make/model match.`);
+    }
+
+    const make = String(lead.vehicleMake || "").trim();
+    const model = String(lead.vehicleModel || "").trim();
+    if (!make || !model) return null;
+
+    let sql = "SELECT vehicle_no, year, selling_price FROM vehicle_stock WHERE UPPER(make) = UPPER(?) AND UPPER(model) = UPPER(?)";
+    const binds = [make, model];
+    const year = Number(lead.vehicleYear);
+    if (Number.isInteger(year) && year > 1900) { sql += " AND year = ?"; binds.push(year); }
+    const cond = String(lead.vehicleCondition || "").trim().toUpperCase();
+    if (cond === "NEW" || cond === "USED") { sql += " AND UPPER(department) = ?"; binds.push(cond); }
+
+    const rows = ((await db.prepare(sql).bind(...binds).all()).results) || [];
+    if (rows.length === 0) return null;
+
+    const prices = new Set(rows.map((r) => validDealerOSPrice(r.selling_price)));
+    const years = new Set(rows.map((r) => r.year).filter(Boolean));
+    return {
+      exact: false,
+      stockNumber: null,
+      price: prices.size === 1 ? [...prices][0] : null, // several different prices = ambiguous, send none
+      year: years.size === 1 ? [...years][0] : null,
+    };
+  } catch (err) {
+    console.warn(`  ⚠️  [dealeros] D1 stock lookup failed — sending lead without price: ${err.message}`);
+    return null;
+  }
+}
+
+async function sendToDealerOS(lead, intent, approvalChance, dest, env) {
   // See file header "DEALEROS ENDPOINT" — .co.za is the correct
   // production domain, confirmed 2026-09-04.
   const endpoint = dest.endpoint || "https://api.dealeros.co.za/api/lead/create";
   const uniqueId = lead.idNumber || lead.mobileNumber || "unknown";
 
-  const payload = {
+  const basePayload = {
     customer: {
       first_name: lead.firstName,
       last_name: lead.lastName || undefined,
@@ -906,17 +995,28 @@ async function sendToDealerOS(lead, intent, approvalChance, dest) {
     },
   };
 
-  // vehicle_specifications requires year+make+model+new_used TOGETHER, or
-  // lead.stock_number (which we never have). Only attach it when we have
-  // make+model to work with — year is always resolvable via the default.
+  const stock = await lookupDealerOSStock(env, lead);
+
+  // Form 2: vehicle_specifications (+ selling_price when D1 has one).
+  // Requires year+make+model+new_used TOGETHER, so only attach it when we
+  // have make+model to work with — year is always resolvable via the default.
+  const specsPayload = { ...basePayload };
   if (lead.vehicleMake && lead.vehicleModel) {
-    payload.vehicle_specifications = {
-      year: resolveVehicleYear(lead),
+    specsPayload.vehicle_specifications = {
+      year: resolveVehicleYear(lead, stock?.year),
       make: lead.vehicleMake,
       model: lead.vehicleModel,
       new_used: String(lead.vehicleCondition || "").trim().toUpperCase() === "NEW" ? "NEW" : "USED",
+      ...(stock?.price ? { selling_price: stock.price } : {}),
     };
   }
+
+  // Form 1: lead.stock_number — only for an explicit, D1-confirmed stock
+  // number. DealerOS does not allow selling_price/colour alongside it.
+  const useStockNumber = dest.preferStockNumber !== false && stock?.exact && stock.stockNumber;
+  const stockPayload = useStockNumber
+    ? { ...basePayload, lead: { ...basePayload.lead, stock_number: stock.stockNumber } }
+    : null;
 
   const requestHeaders = {
     "Content-Type": "application/json",
@@ -929,30 +1029,47 @@ async function sendToDealerOS(lead, intent, approvalChance, dest) {
   const redactedToken = dest.dealerosToken ? `${dest.dealerosToken.slice(0, 8)}...REDACTED` : "(missing)";
   const requestHeadersForLog = { ...requestHeaders, Authorization: `Bearer ${redactedToken}` };
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: requestHeaders,
-    body: JSON.stringify(payload),
-  });
-
   // Read the body ONCE as text first — res.json() consumes the stream, and
   // if the body isn't valid JSON (e.g. a WAF/edge block page, which is
   // often HTML or plain text) a second read attempt would throw. Parsing
   // from the captured text avoids that entirely.
-  const rawBodyText = await res.text();
-  let data = {};
-  try {
-    data = rawBodyText ? JSON.parse(rawBodyText) : {};
-  } catch {
-    data = {};
+  const post = async (payload) => {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: requestHeaders,
+      body: JSON.stringify(payload),
+    });
+    const rawBodyText = await res.text();
+    let data = {};
+    try {
+      data = rawBodyText ? JSON.parse(rawBodyText) : {};
+    } catch {
+      data = {};
+    }
+    return { res, rawBodyText, data, payload };
+  };
+
+  let attempt = await post(stockPayload || specsPayload);
+
+  // Stock number unknown/sold on the DealerOS side → retry once as a normal
+  // make/model lead (with price) rather than losing the lead.
+  if (!attempt.res.ok && stockPayload && attempt.res.status === 422 && /stock/i.test(attempt.rawBodyText)) {
+    console.warn(`  ⚠️  [dealeros] stock_number ${stock.stockNumber} rejected (422) — retrying once with vehicle_specifications.`);
+    attempt = await post(specsPayload);
   }
 
+  const { res, rawBodyText, data, payload } = attempt;
   if (!res.ok) {
     await logDealerOSFailureDiagnostics(res, rawBodyText, endpoint, requestHeadersForLog, payload);
     throw new Error(`DealerOS lead creation failed: ${res.status} — ${rawBodyText || "{}"}`);
   }
 
   const externalLeadId = data?.data?.lead_id ?? null;
-  console.log(`  ✅ [dealeros] Lead created for dealership ${dest.dealershipId} — DealerOS lead_id: ${externalLeadId}`);
+  const how = payload.lead.stock_number
+    ? `stock ${payload.lead.stock_number}`
+    : payload.vehicle_specifications?.selling_price
+      ? `price R${payload.vehicle_specifications.selling_price}`
+      : "no price";
+  console.log(`  ✅ [dealeros] Lead created for dealership ${dest.dealershipId} (${how}) — DealerOS lead_id: ${externalLeadId}`);
   return { ...data, externalLeadId };
 }
