@@ -932,6 +932,22 @@ async function lookupDealerOSStock(env, lead) {
   const db = env && env.STOCK_DB;
   if (!db) return null;
   try {
+    // Widget leads arrive via Seriti, which can't carry a stock number. The
+    // backend (preQual.js) saves the car the applicant picked in
+    // lead_vehicle_choice, keyed by mobile (last 9 digits). Use it as the exact match.
+    if (!String(lead.vehicleStockNumber || "").trim()) {
+      const m = String(lead.mobileNumber || "").replace(/\D/g, "").slice(-9);
+      if (m.length === 9) {
+        const saved = await db
+          .prepare("SELECT stock_number FROM lead_vehicle_choice WHERE mobile = ? AND created_at >= datetime('now','-7 days') ORDER BY id DESC LIMIT 1")
+          .bind(m)
+          .first();
+        if (saved && saved.stock_number) {
+          lead = { ...lead, vehicleStockNumber: saved.stock_number };
+          console.log(`  🔎 [dealeros] picked car found for lead: ${saved.stock_number}`);
+        }
+      }
+    }
     const stockNo = String(lead.vehicleStockNumber || "").trim();
     if (stockNo) {
       const row = await db
